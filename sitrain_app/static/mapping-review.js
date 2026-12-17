@@ -23,7 +23,12 @@ async function syncMap(cid) {
 async function startAutomaticSync(cid) {
   mappingDialog('<div class="dialog-head"><h2>正在比对图片</h2></div><p class="notice">正在识别 Word 中的幻灯片图片并比对 PPT 页面，请稍候…</p>');
   try {
-    await api(`/api/chapters/${cid}/sync/map`, {method: 'POST'});
+    const result = await api(`/api/chapters/${cid}/sync/map`, {method: 'POST'});
+    if (result.no_sync_required) {
+      mappingDialog('<div class="dialog-head"><h2>本章无需图片同步</h2><button type="button" onclick="closeMappingReview()">×</button></div><p class="notice">没有需要同步的幻灯片图片，Word 原图保持不变。可返回教材项目下载章节包或项目包。</p><button type="button" class="primary full" onclick="closeMappingReview()">完成</button>');
+      await refreshAll();
+      return;
+    }
     await showPendingMappings(cid);
   } catch (error) {
     mappingDialog(`<div class="dialog-head"><h2>暂未完成图片识别</h2><button type="button" onclick="closeMappingReview()">×</button></div><p class="notice">${esc(error.message)}</p><button type="button" onclick="startAutomaticSync('${cid}')">重试</button>`);

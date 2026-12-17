@@ -65,7 +65,8 @@ def _fresh_database(provider: dict, path: Path) -> bytes:
         db.init_db()
         settings = json.loads(provider["config_json"] or "{}")
         # Copy translation limits only; never include arbitrary request headers.
-        safe_settings = {key: settings[key] for key in ("source_lang", "target_lang", "temperature", "batch_size", "concurrency", "rpm", "timeout", "retries", "backoff") if key in settings}
+        safe_settings = {key: settings[key] for key in ("source_lang", "target_lang", "temperature", "batch_size", "concurrency", "rpm", "tpm", "max_output_tokens", "timeout", "retries", "backoff") if key in settings}
+        safe_settings.setdefault('tpm', 18000)
         with db.connect() as conn:
             conn.execute("UPDATE providers SET enabled=0,is_default=0")
             conn.execute("""UPDATE providers SET name=?,protocol=?,base_url=?,api_key=?,model=?,config_json=?,

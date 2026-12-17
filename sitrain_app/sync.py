@@ -25,7 +25,7 @@ _page_index_lock = threading.RLock()
 
 
 def _pair(chapter_id: str) -> tuple[dict, dict]:
-    files = db.rows("SELECT * FROM files WHERE chapter_id=? ORDER BY created_at,id", (chapter_id,))
+    files = db.rows("SELECT * FROM files WHERE chapter_id=? AND status<>'deleted' ORDER BY created_at,id", (chapter_id,))
     ppt = next((f for f in files if f["extension"] in {".pptx", ".ppt"}), None)
     word = next((f for f in files if f["extension"] in {".docx", ".doc"}), None)
     if not ppt or not word:
@@ -71,7 +71,15 @@ def mapping_signature(mappings: list[dict]) -> str:
 def sync_needs_apply(chapter_id: str, version: dict | None = None) -> bool:
     mappings = db.rows("SELECT * FROM ppt_word_mappings WHERE chapter_id=?", (chapter_id,))
     if not mappings:
-        return version is None
+        if version is None:
+            return True
+        try:
+            ppt, word = _pair(chapter_id)
+            metadata = version.get("metadata") or {}
+            return (metadata.get("ppt_version") != _latest(ppt["id"], "published")["id"] or
+                    metadata.get("word_base_version") != word_base_version(word["id"])["id"])
+        except RuntimeError:
+            return True
     if any(not m["confirmed"] and m["decision"] != "keep_original" for m in mappings):
         return True
     if version is None:
@@ -171,7 +179,10 @@ def save_mapping_decision(mapping_id: str, slide_number: int | None, keep_origin
     decision = "keep_original" if keep_original else "manual"
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        existing = dict(conn.execute("SELECT * FROM ppt_word_mappings WHERE id=?", (mapping_id,)).fetchone())
+        row = conn.execute("SELECT * FROM ppt_word_mappings WHERE id=?", (mapping_id,)).fetchone()
+        if row is None:
+            raise RuntimeError("图片对应关系已变化，请重新打开教材项目")
+        existing = dict(row)
         if existing["confirmed"] or existing["decision"] == "keep_original":
             if existing["decision"] == decision and (keep_original or existing["slide_number"] == slide_number):
                 return db.row("SELECT * FROM ppt_word_mappings WHERE id=?", (mapping_id,))
@@ -200,11 +211,40 @@ def _slide_count(path: Path) -> int:
 
 
 def _word_slide_media(path: Path) -> list[str]:
+    """Keep vectors and slide-sized rasters; exclude obvious decorations."""
+    names = []
     with zipfile.ZipFile(path) as archive:
-        # SITRAIN source material uses full-slide EMF/WMF media with a VML
-        # crop.  Small PNG/JPEG illustrations are not slide substitutes.
-        names = [n for n in archive.namelist() if re.fullmatch(r"word/media/image\d+\.(?:emf|wmf)",n,re.I)]
-    return sorted(names,key=lambda n:int(re.search(r"image(\d+)",n,re.I).group(1)))
+        for name in archive.namelist():
+            if not re.fullmatch(r'word/media/image\d+\.[a-z0-9]+', name, re.I):
+                continue
+            suffix = Path(name).suffix.lower()
+            if suffix not in {'.png', '.jpg', '.jpeg'}:
+                # Unknown formats remain explicit candidates, never a reason
+                # to silently skip potentially real slide content.
+                names.append(name)
+                continue
+            try:
+                if archive.getinfo(name).file_size > 32 * 1024 * 1024:
+                    raise ValueError('oversized image')
+                with Image.open(io.BytesIO(archive.read(name))) as picture:
+                    width, height = picture.size
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                raise RuntimeError('无法读取 Word 内嵌图片，请检查原文件后重试图片识别') from exc
+            if width >= 320 and height >= 180 and 1.2 <= width / height <= 2.1:
+                names.append(name)
+    return sorted(names, key=lambda n: int(re.search(r'image(\d+)', n, re.I).group(1)))
+
+
+def chapter_needs_sync(chapter_id: str, word_id: str) -> bool:
+    # Existing decisions remain authoritative, including low-confidence images.
+    if db.row('SELECT id FROM ppt_word_mappings WHERE chapter_id=? LIMIT 1', (chapter_id,)):
+        return True
+    try:
+        source = _latest(word_id, 'working', 'original')
+        return bool(_word_slide_media(Path(source['path'])))
+    except (OSError, RuntimeError, zipfile.BadZipFile):
+        # A failed inspection is never treated as proof that no sync is needed.
+        return True
 
 
 def _is_cover_slide(path: Path, page: int) -> bool:
@@ -266,6 +306,8 @@ def _visual_distance(left: list[list[float]], right: list[list[float]]) -> float
 def _visual_mappings(word_path: Path, ppt_path: Path, cache_dir: Path) -> list[tuple[str, int, float, bool, list[dict]]]:
     """Match full-slide Word media to the original PPT by visual evidence."""
     parts = _word_slide_media(word_path)
+    if not parts:
+        return []
     slides = _slide_count(ppt_path)
     cache_dir.mkdir(parents=True, exist_ok=True)
     slide_fingerprints = [_page_fingerprints(Image.open(render_preview(ppt_path, page, cache_dir)).convert("RGB"))
@@ -286,7 +328,8 @@ def _visual_mappings(word_path: Path, ppt_path: Path, cache_dir: Path) -> list[t
             # rejects unrelated diagrams even if they happen to be the least
             # different image on the page.
             margin = next_score - best_score
-            reliable = best_score <= 450 and margin >= max(30, best_score * 0.5)
+            reliable = (Path(part).suffix.lower() in {'.emf', '.wmf'} and
+                        best_score <= 450 and margin >= max(30, best_score * 0.5))
             confidence = min(0.99, max(0.05, margin / max(1.0, next_score)))
             choices = [{"slide_number": page, "score": round(score, 2)} for score, page in ranked[:3]]
             candidates.append((part, best_page, confidence, reliable, choices))
@@ -308,7 +351,7 @@ def _visual_mappings(word_path: Path, ppt_path: Path, cache_dir: Path) -> list[t
     # cover, the first content image is slide 2 when the next image already
     # has a reliable, later visual match.  This avoids asking teachers to
     # confirm an otherwise obvious mapping while never guessing a middle page.
-    if len(result) >= 2 and not result[0][3] and result[1][3] and result[1][1] >= 4 and _is_cover_slide(ppt_path, 1):
+    if len(result) >= 2 and Path(result[0][0]).suffix.lower() in {'.emf', '.wmf'} and not result[0][3] and result[1][3] and result[1][1] >= 4 and _is_cover_slide(ppt_path, 1):
         part, _page, _confidence, _accepted, choices = result[0]
         if all(choice["slide_number"] != 2 for choice in choices):
             choices = [{"slide_number": 2, "score": None, "reason": "sequence_after_cover"}, *choices]
@@ -322,7 +365,7 @@ def create_mappings(chapter_id: str) -> list[dict]:
 
 
 def _create_mappings(chapter_id: str) -> list[dict]:
-    files = db.rows("SELECT * FROM files WHERE chapter_id=?",(chapter_id,))
+    files = db.rows("SELECT * FROM files WHERE chapter_id=? AND status<>'deleted'",(chapter_id,))
     ppt = next((f for f in files if f["extension"] in {".pptx",".ppt"}),None)
     word = next((f for f in files if f["extension"] in {".docx",".doc"}),None)
     if not ppt or not word:
@@ -338,7 +381,7 @@ def _create_mappings(chapter_id: str) -> list[dict]:
     word_path = Path(_latest(word["id"],"working","original")["path"])
     visual = _visual_mappings(word_path, original_ppt_path, file_dir(word["id"]) / "mapping_previews")
     if not visual:
-        raise RuntimeError("Word 中未发现可映射的幻灯片图片")
+        return []
     now = db.utcnow()
     with db.connect() as conn:
         for part, slide_no, confidence, confirmed, choices in visual:
@@ -386,6 +429,8 @@ def _apply_sync(chapter_id: str) -> str:
     mappings = db.rows("SELECT * FROM ppt_word_mappings WHERE chapter_id=? ORDER BY slide_number",(chapter_id,))
     if not mappings:
         mappings = create_mappings(chapter_id)
+    if not mappings:
+        raise RuntimeError('本章无需图片同步，Word 原图已保留，请直接下载章节包')
     _ensure_batch(chapter_id, mappings)
     if any(not m["confirmed"] and m["decision"] != "keep_original" for m in mappings):
         raise RuntimeError("请先逐项确认所有待确认图片，再生成同步 Word")
@@ -443,6 +488,8 @@ def _export_replacements(ppt_path: Path, resolved: list[dict], export_dir: Path)
         replacements = {}
         for mapping in resolved:
             ext = Path(mapping["media_part"]).suffix.lstrip(".").upper()
+            if ext not in {'EMF', 'WMF', 'PNG', 'JPG', 'JPEG'}:
+                raise RuntimeError('此图片格式暂不能同步替换，请在图文对应中选择保留 Word 原图')
             export_format = "EMF" if ext in {"EMF","WMF"} else ("JPG" if ext in {"JPG","JPEG"} else "PNG")
             target = export_dir/f"slide_{mapping['slide_number']}.{ext.lower()}"
             deck.Slides(mapping["slide_number"]).Export(str(target.resolve()),export_format)

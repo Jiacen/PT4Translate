@@ -30,7 +30,7 @@ def test_health_and_dual_entry_data_model(client):
     health = client.get("/api/health").json()
     assert health["ok"] is True
     assert health["version"] == "0.1.2"
-    assert health["release"] == "0.1.2-fix2"
+    assert health["release"] == "0.1.2-fix7"
     assert health["llm"]["status"] == "neutral"
     project = client.post("/api/projects", json={"name":"TIA Portal 教材","description":"回归"}).json()
     chapter = client.post(f"/api/projects/{project['id']}/chapters", json={"name":"用户界面"}).json()
@@ -300,8 +300,8 @@ def test_ppt_translation_pipeline_preserves_title_breaks_and_rejects_flattened_m
     paragraph._p.append(OxmlElement('a:br'))
     second = paragraph.add_run(); second.text = 'Control panel'; second.font.size = Pt(18); second.font.bold = False
     deck.save(source)
-    db.execute("INSERT INTO translation_memory(id,source_norm,source,target,approved_at) VALUES(?,?,?,?,?)",
-               (db.new_id(), normalize('Step 1\nControl panel'), 'Step 1\nControl panel', '步骤1控制面板', db.utcnow()))
+    monkeypatch.setattr(pipeline.file_memory, 'for_file', lambda _file_id: [
+        {'source_norm': normalize('Step 1\nControl panel'), 'source': 'Step 1\nControl panel', 'target': '步骤1控制面板'}])
     with source.open('rb') as stream:
         response = client.post('/api/files/upload', files={'upload': (source.name, stream)})
     assert response.status_code == 200, response.text
@@ -515,7 +515,7 @@ def test_qwen_translation_uses_bounded_parallel_requests(monkeypatch):
     active = peak = 0
     lock = threading.Lock()
 
-    def fake_post(_config, payload):
+    def fake_post(_config, payload, **_kwargs):
         nonlocal active, peak
         with lock:
             active += 1

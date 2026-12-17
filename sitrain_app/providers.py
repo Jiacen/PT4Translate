@@ -6,6 +6,8 @@ import random
 import re
 import time
 import threading
+import math
+from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from typing import Callable
@@ -13,6 +15,7 @@ from typing import Callable
 import requests
 
 from .ppt_fidelity import restore_soft_breaks
+from .provider_limits import RequestCancelled, estimate_request, request_cache_key, shared_limiter, token_count
 
 
 @dataclass
@@ -24,6 +27,8 @@ class TranslationRequest:
     memory: list[dict]
     preserve_line_breaks: bool = False
     line_groups: dict[str, list[int]] | None = None
+    cache_file_id: str | None = None
+    on_wait: Callable[[str], None] | None = None
 
 
 class ProviderError(RuntimeError):
@@ -35,70 +40,101 @@ def _key(config: dict) -> str:
     return os.getenv(env_name, "") if env_name else config.get("api_key", "")
 
 
-class _RateLimiter:
-    """Small, provider-local start-rate limiter shared by concurrent Qwen calls."""
-
-    def __init__(self, requests_per_minute: int):
-        self.interval = 60.0 / requests_per_minute if requests_per_minute > 0 else 0.0
-        self.next_start = 0.0
-        self.lock = threading.Lock()
-
-    def wait(self) -> None:
-        if not self.interval:
-            return
-        with self.lock:
-            now = time.monotonic()
-            scheduled = max(now, self.next_start)
-            self.next_start = scheduled + self.interval
-        delay = scheduled - now
-        if delay > 0:
-            time.sleep(delay)
+class _HTTPProviderError(ProviderError):
+    def __init__(self, message, *, retryable=False, rate_limited=False, retry_after=0):
+        super().__init__(message)
+        self.retryable, self.rate_limited, self.retry_after = retryable, rate_limited, retry_after
 
 
-_provider_limiters: dict[tuple[str, int], _RateLimiter] = {}
-_provider_limiters_lock = threading.Lock()
+def _retry_after(value) -> float:
+    try:
+        seconds = float(value)
+        return max(0, seconds) if math.isfinite(seconds) else 0
+    except (TypeError, ValueError):
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            return 0
 
 
-def _shared_rate_limiter(config: dict, requests_per_minute: int) -> _RateLimiter:
-    """Limit every active file together, rather than once per file."""
-    key = (str(config.get("id") or config.get("name") or config.get("base_url")), requests_per_minute)
-    with _provider_limiters_lock:
-        limiter = _provider_limiters.get(key)
-        if limiter is None:
-            limiter = _RateLimiter(requests_per_minute)
-            _provider_limiters[key] = limiter
-        return limiter
+def _http_error(response, key, protocol):
+    try:
+        body = response.json()
+        error = body.get('error') or body
+        code = str(error.get('code') or error.get('type') or '')
+        message = str(error.get('message') or '')
+    except (ValueError, TypeError, AttributeError):
+        code, message = '', str(getattr(response, 'text', ''))[:300]
+    status = response.status_code
+    text = (code + ' ' + message).lower()
+    billing = any(word in text for word in ('budgetlimitexceeded', 'free allocated quota', 'arrearage', 'billoverdue')) or ('insufficient_quota' in text and protocol != 'qwen_mt' and 'throttling.' not in text)
+    if status == 429 and not billing:
+        message = '翻译接口触发请求次数或 Token 用量限制，已等待重试；若仍失败，可稍后仅重试本章失败文件'
+        limited, retryable = True, True
+    elif billing:
+        message = '翻译账号的预算、免费额度或计费状态受限，请管理员检查阿里云控制台后重试'
+        limited, retryable = False, False
+    elif status == 401:
+        message = '翻译服务认证失败，请管理员检查 API Key 与接口地域'
+        limited, retryable = False, False
+    else:
+        limited, retryable = False, status in (408, 409, 425) or status >= 500
+    # Never expose credentials even if an upstream gateway echoes its request.
+    message = message.replace(key, '[已隐藏]') if key else message
+    after = _retry_after(getattr(response, 'headers', {}).get('Retry-After'))
+    return _HTTPProviderError(f'HTTP {status}{" · " + code if code else ""}：{message}',
+                              retryable=retryable, rate_limited=limited, retry_after=after)
 
 
-def _post(config: dict, payload: dict) -> dict:
+def _post(config: dict, payload: dict, *, on_wait=None, cancelled=None) -> dict:
     key = _key(config)
     if not key:
         raise ProviderError(f"Provider {config['name']} 未配置 API Key")
     settings = config.get("config", {})
     headers = {"Authorization":f"Bearer {key}","Content-Type":"application/json",**settings.get("headers",{})}
     url = config["base_url"].rstrip("/") + "/chat/completions"
-    retries = max(0,int(settings.get("retries",3)))
+    retries = min(8, max(0,int(settings.get("retries",3))))
+    limiter = shared_limiter(config) if config.get('protocol') == 'qwen_mt' else None
+    clock = limiter.clock if limiter else time.monotonic
+    deadline = clock() + 600
     for attempt in range(retries + 1):
+        if cancelled is not None and cancelled.is_set():
+            raise RequestCancelled('本文件的翻译请求已停止')
+        try:
+            receipt = limiter.wait(estimate_request(payload), on_wait=on_wait, cancelled=cancelled, deadline=deadline) if limiter else None
+        except ValueError as exc:
+            raise ProviderError(str(exc)) from exc
         try:
             response = requests.post(url,headers=headers,json=payload,timeout=float(settings.get("timeout",120)))
             if response.status_code >= 400:
-                retry_after = response.headers.get("Retry-After") if response.status_code == 429 else None
-                if retry_after:
-                    try:
-                        time.sleep(min(60.0, max(0.0, float(retry_after))))
-                    except ValueError:
-                        pass
-                raise ProviderError(f"HTTP {response.status_code}: {response.text[:300]}")
-            return response.json()
+                raise _http_error(response, key, config.get('protocol'))
+            result = response.json()
+            if limiter and isinstance(result, dict):
+                limiter.settle(receipt, (result.get('usage') or {}).get('total_tokens'))
+            return result
         except (requests.RequestException, ValueError, ProviderError) as exc:
-            if attempt >= retries:
+            if attempt >= retries or isinstance(exc, _HTTPProviderError) and not exc.retryable:
                 raise ProviderError(str(exc)) from exc
-            time.sleep(float(settings.get("backoff",2)) * (2 ** attempt) + random.random())
+            delay = float(settings.get("backoff",2)) * (2 ** attempt) + random.random()
+            if isinstance(exc, _HTTPProviderError):
+                delay = max(delay, exc.retry_after)
+                if exc.rate_limited:
+                    delay = max(delay, min(300, 65 * (2 ** attempt)))
+            if on_wait:
+                on_wait(f'接口暂时受限或连接中断，等待约 {math.ceil(delay)} 秒后自动重试')
+            if limiter:
+                limiter.pause(delay)
+            else:
+                if clock() + delay > deadline:
+                    raise ProviderError('接口要求的等待时间超过本轮自动重试上限，请稍后重试失败文件') from exc
+                time.sleep(delay)
     raise ProviderError("unreachable")
 
 
 def _choice_text(response: dict) -> str:
     try:
+        if response['choices'][0].get('finish_reason') == 'length':
+            raise ProviderError('译文达到单次输出长度上限，未保存截断结果；请在管理设置提高单次输出上限后重试')
         content = response["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise ProviderError("Provider 返回结构无 choices[0].message.content") from exc
@@ -112,9 +148,13 @@ def translate_qwen(config: dict, request: TranslationRequest, progress: Callable
     # Qwen-MT accepts one source text per request.  Parallelise only the network
     # calls, so each stable unit ID still maps to exactly one returned translation.
     concurrency = min(8, max(1, int(settings.get("concurrency", 4))))
-    limiter = _shared_rate_limiter(config, max(0, int(settings.get("rpm", 0))))
+    config = {**config, 'protocol': 'qwen_mt'}
+    cancelled = threading.Event()
+    errors, error_lock = [], threading.Lock()
 
     def translate_one(key: str, text: str) -> tuple[str, str]:
+        if cancelled.is_set():
+            raise RequestCancelled('本文件的翻译请求已停止')
         options = {"source_lang":request.source_lang,"target_lang":request.target_lang}
         if request.terms:
             options["terms"] = [{"source":t["source"],"target":t["target"]} for t in request.terms[:50]]
@@ -123,17 +163,47 @@ def translate_qwen(config: dict, request: TranslationRequest, progress: Callable
         if settings.get("domains"):
             options["domains"] = settings["domains"]
         payload = {"model":config["model"],"messages":[{"role":"user","content":text}],
-                   "temperature":settings.get("temperature",0.1),"translation_options":options}
-        limiter.wait()
-        return key, _choice_text(_post(config,payload))
+                   "temperature":settings.get("temperature",0.1),"translation_options":options,
+                   "max_tokens": min(max(256, token_count(text) * 3 + 128), max(256, int(settings.get('max_output_tokens', 8192))))}
+        try:
+            cap = max(256, int(settings.get('max_output_tokens', 8192)))
+            for output_limit in dict.fromkeys((payload['max_tokens'], cap)):
+                payload['max_tokens'] = output_limit
+                cache_key = request_cache_key(config, payload)
+                if request.cache_file_id:
+                    from . import db
+                    checkpoint = db.row('SELECT translated_text FROM translation_checkpoints WHERE file_id=? AND cache_key=?', (request.cache_file_id, cache_key))
+                    if checkpoint:
+                        return key, checkpoint['translated_text']
+                response = _post(config, payload, on_wait=request.on_wait, cancelled=cancelled)
+                if response.get('choices') and response['choices'][0].get('finish_reason') == 'length' and output_limit < cap:
+                    continue
+                translated = _choice_text(response)
+                if request.cache_file_id:
+                    db.execute('INSERT OR REPLACE INTO translation_checkpoints VALUES(?,?,?,?)', (request.cache_file_id, cache_key, translated, db.utcnow()))
+                return key, translated
+        except Exception as exc:
+            with error_lock:
+                if not errors:
+                    errors.append(exc)
+            cancelled.set()
+            raise
 
     output: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="qwen-mt") as executor:
         futures = [executor.submit(translate_one, key, text) for key, text in request.units]
-        for completed, future in enumerate(as_completed(futures), 1):
-            key, translated = future.result()
-            output[key] = translated
-            progress(completed, len(request.units))
+        try:
+            for completed, future in enumerate(as_completed(futures), 1):
+                key, translated = future.result()
+                output[key] = translated
+                progress(completed, len(request.units))
+        except Exception:
+            cancelled.set()
+            for future in futures:
+                future.cancel()
+            if errors:
+                raise errors[0]
+            raise
     return output
 
 

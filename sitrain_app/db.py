@@ -118,10 +118,33 @@ CREATE TABLE IF NOT EXISTS mapping_batches (
   source_signature TEXT NOT NULL, initial_pending INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS file_trash (
+  file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+  previous_status TEXT NOT NULL, chapter_name TEXT NOT NULL,
+  chapter_position INTEGER NOT NULL, related_json TEXT NOT NULL DEFAULT '{}',
+  deleted_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS translation_checkpoints (
+  file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  cache_key TEXT NOT NULL, translated_text TEXT NOT NULL, created_at TEXT NOT NULL,
+  PRIMARY KEY(file_id, cache_key)
+);
 CREATE INDEX IF NOT EXISTS idx_files_chapter ON files(chapter_id);
 CREATE INDEX IF NOT EXISTS idx_units_file_status ON translation_units(file_id,status);
 CREATE INDEX IF NOT EXISTS idx_versions_file ON file_versions(file_id,version_type,sequence);
 CREATE INDEX IF NOT EXISTS idx_review_changes_file ON review_changes(file_id,created_at);
+CREATE TABLE IF NOT EXISTS task_progress (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  started_at TEXT NOT NULL, sampled_at REAL NOT NULL, active_seconds REAL NOT NULL DEFAULT 0,
+  done INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+  stage TEXT NOT NULL DEFAULT 'translating', waiting_until REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS file_translation_memory (
+  file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  source_norm TEXT NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL,
+  origin_unit_id TEXT, approved_at TEXT NOT NULL,
+  PRIMARY KEY(file_id,source_norm)
+);
 """
 
 
@@ -174,8 +197,14 @@ def init_db() -> None:
                 qwen_config = json.loads(qwen[0] or "{}")
             except json.JSONDecodeError:
                 qwen_config = {}
+            changed = False
             if not qwen_config.get("rpm"):
                 qwen_config["rpm"] = 60
+                changed = True
+            if "tpm" not in qwen_config:
+                qwen_config["tpm"] = 18000
+                changed = True
+            if changed:
                 conn.execute("UPDATE providers SET config_json=?, updated_at=? WHERE id='qwen-mt'",
                              (json.dumps(qwen_config, ensure_ascii=False), utcnow()))
         conn.execute("UPDATE tasks SET status='queued', detail='服务重启后恢复' WHERE status='running'")

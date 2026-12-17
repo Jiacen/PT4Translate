@@ -67,3 +67,13 @@ test('page-index response enriches current image without clearing its selection'
   assert.equal(ui.state().selected,3);
   assert.match(ui.html(),/Word 第 8 页/);
 });
+
+test('decoration-only chapter finishes without looping back to recognition or applying sync',async()=>{
+  const ui=setup();
+  ui.ctx.api=async(url,options)=>{ui.calls.push({url,options});return {mappings:[],no_sync_required:true}};
+  await ui.ctx.startAutomaticSync('chapter');
+  assert.match(ui.html(),/本章无需图片同步/);
+  assert.match(ui.html(),/Word 原图保持不变/);
+  assert.equal(ui.calls.length,1);
+  assert.equal(ui.calls[0].url,'/api/chapters/chapter/sync/map');
+});

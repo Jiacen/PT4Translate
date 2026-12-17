@@ -8,12 +8,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import db
+from . import task_progress, file_memory
 from .documents import (TRANSLATE_OFFICE_IMAGE_TEXT, convert_legacy, document_page_count,
                         extract_units, preflight, prepare_preview_cache, rebuild)
 from .providers import TranslationRequest, translate
 from .ppt_fidelity import inherited_part_pages, paragraph_line_groups
 from .storage import checksum, file_dir
-from .review_versions import serialized
+from .review_versions import is_word_text_review, serialized
 from .terminology import Term, TerminologyEngine, normalize, residual_source_issues
 
 
@@ -37,6 +38,8 @@ def add_version(file_id: str, version_type: str, path: Path, metadata: dict | No
 
 def prepare_file(file_id: str) -> None:
     file = db.row("SELECT * FROM files WHERE id=?",(file_id,))
+    if not file or file["status"] == "deleted":
+        return
     source_v = _version(file_id,"original")
     source = Path(source_v["path"])
     try:
@@ -90,14 +93,22 @@ def schedule_translation(task_id: str, provider_id: str | None = None) -> None:
 
 def _enqueue_translation(file_id: str, provider_id: str | None = None) -> str | None:
     """Create the durable task for one ready file, without starting it twice."""
+    file = db.row("SELECT status FROM files WHERE id=?", (file_id,))
+    if not file or file["status"] == "deleted":
+        return None
     revision = db.scalar("SELECT COALESCE(MAX(revision),0) FROM translation_units WHERE file_id=?", (file_id,))
     key = f"translate:{file_id}:{revision}:{provider_id or 'default'}"
     existing = db.row("SELECT id FROM tasks WHERE idempotency_key=?", (key,))
     if existing:
+        with db.connect() as conn:
+            changed = conn.execute("UPDATE tasks SET status='queued',progress=0,detail='等待重试失败文件',updated_at=? WHERE id=? AND status='failed' AND EXISTS(SELECT 1 FROM files WHERE id=? AND status='ready')", (db.utcnow(), existing['id'], file_id)).rowcount
+        if changed:
+            return existing['id']
         return None
     task_id, now = db.new_id(), db.utcnow()
-    db.execute("INSERT INTO tasks(id,file_id,task_type,status,idempotency_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-               (task_id, file_id, "translate", "queued", key, now, now))
+    resume = bool(db.row("SELECT id FROM tasks WHERE file_id=? AND task_type='translate' AND status='failed' LIMIT 1", (file_id,)))
+    db.execute("INSERT INTO tasks(id,file_id,task_type,status,idempotency_key,detail,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+               (task_id, file_id, "translate", "queued", key, '等待重试失败文件' if resume else '', now, now))
     return task_id
 
 
@@ -115,6 +126,37 @@ def start_project_translation(project_id: str) -> None:
     schedule_project_translation(project_id)
 
 
+@serialized
+def retry_chapter_translation(chapter_id: str) -> dict:
+    """Re-enter the normal chapter queue; never resubmit successful siblings."""
+    with _project_queue_lock, db.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        chapter = conn.execute('SELECT * FROM chapters WHERE id=?', (chapter_id,)).fetchone()
+        if not chapter:
+            raise RuntimeError('章节不存在')
+        files = conn.execute("SELECT * FROM files WHERE chapter_id=? AND status='failed' ORDER BY created_at", (chapter_id,)).fetchall()
+        retried, skipped = [], []
+        for file in files:
+            translated_before = conn.execute("SELECT id FROM tasks WHERE file_id=? AND task_type='translate' AND status='failed' LIMIT 1", (file['id'],)).fetchone()
+            if not translated_before:
+                skipped.append(file['original_name'])
+                continue
+            if conn.execute("SELECT id FROM tasks WHERE file_id=? AND status IN ('queued','running') LIMIT 1", (file['id'],)).fetchone():
+                continue
+            if conn.execute("SELECT id FROM file_versions WHERE file_id=? AND version_type='review' LIMIT 1", (file['id'],)).fetchone():
+                skipped.append(file['original_name'])
+                continue
+            conn.execute("UPDATE files SET status='ready',error=NULL,updated_at=? WHERE id=? AND status='failed'", (db.utcnow(), file['id']))
+            retried.append(file['id'])
+        if files and not retried and skipped:
+            raise RuntimeError('这些文件在解析阶段失败或已有原位校对版本，不能直接重新翻译：' + '、'.join(skipped))
+        if retried:
+            conn.execute("UPDATE projects SET workflow_status='translating',updated_at=? WHERE id=?", (db.utcnow(), chapter['project_id']))
+    if retried:
+        schedule_project_translation(chapter['project_id'])
+    return {'retried': len(retried), 'file_ids': retried, 'skipped_files': skipped}
+
+
 def schedule_project_translation(project_id: str) -> None:
     """Run exactly one chapter at a time, while allowing its Word/PPT files
     to occupy the two bounded file workers together.
@@ -129,14 +171,16 @@ def schedule_project_translation(project_id: str) -> None:
             return
         active = db.row("""SELECT t.id FROM tasks t
             JOIN files f ON f.id=t.file_id
-            WHERE f.project_id=? AND t.task_type='translate'
+            WHERE f.project_id=? AND f.status<>'deleted' AND t.task_type='translate'
               AND t.status IN ('queued','running') LIMIT 1""", (project_id,))
         if active:
             return
         chapters = db.rows("SELECT * FROM chapters WHERE project_id=? ORDER BY position,created_at", (project_id,))
         for chapter in chapters:
-            files = db.rows("SELECT * FROM files WHERE chapter_id=? ORDER BY created_at", (chapter["id"],))
-            if not files or any(file["status"] == "preflight" for file in files):
+            files = db.rows("SELECT * FROM files WHERE chapter_id=? AND status<>'deleted' ORDER BY created_at", (chapter["id"],))
+            if not files:
+                continue
+            if any(file["status"] == "preflight" for file in files):
                 return
             ready = [file for file in files if file["status"] == "ready"]
             if not ready:
@@ -152,18 +196,35 @@ def schedule_project_translation(project_id: str) -> None:
 
 
 @serialized
-def refresh_machine_version(file_id: str) -> str | None:
-    if _version(file_id, "review"):
+def refresh_machine_version(file_id: str, *, prepare_preview: bool = True) -> str | None:
+    review = _version(file_id, "review")
+    word_review = is_word_text_review(review)
+    if review and not word_review:
         raise RuntimeError("已有原位校对版本，不能用重新翻译覆盖人工修改")
     file = db.row("SELECT * FROM files WHERE id=?", (file_id,))
-    if not file or file["status"] not in {"review", "published"}:
+    if not file or file["status"] not in {"review", "published", "building"}:
         return None
-    source_v = _version(file_id, "working") or _version(file_id, "original")
+    source_v = review if word_review else _version(file_id, "working") or _version(file_id, "original")
     source_json_path = (file.get("preflight") or {}).get("source_json")
     units = db.rows("SELECT * FROM translation_units WHERE file_id=? ORDER BY CAST(stable_key AS INTEGER),stable_key", (file_id,))
-    output = rebuild(Path(source_v["path"]), Path(source_json_path) if source_json_path else None, units,
-                     file_dir(file_id) / "machine", file["source_language"], file["target_language"])
-    version_id = add_version(file_id, "machine", output, {"generated_from": "machine_and_review"})
+    if word_review and not units:
+        return review['id']
+    output_dir = file_dir(file_id) / "review" / db.new_id() if word_review else file_dir(file_id) / "machine"
+    source_path = Path(source_v['path'])
+    if word_review:
+        # The core appends a language suffix. A fixed working filename keeps
+        # repeated edits from growing names past Windows' path limit.
+        source_path = file_dir(file_id) / 'word-review-source.docx'
+        shutil.copyfile(source_v['path'], source_path)
+    output = rebuild(source_path, Path(source_json_path) if source_json_path else None, units,
+                     output_dir, file["source_language"], file["target_language"])
+    if word_review:
+        machine = _version(file_id, 'machine')
+        output = output.rename(output_dir / Path((machine or source_v)['path']).name)
+    metadata = {**review['metadata'], 'base_version': review['id']} if word_review else {"generated_from": "machine_and_review"}
+    version_id = add_version(file_id, "review" if word_review else "machine", output, metadata)
+    if not prepare_preview:
+        return version_id
     try:
         # A revised Word is a new immutable version.  Its page images must not
         # reuse a prior version's cache, otherwise saved text appears unchanged.
@@ -289,7 +350,7 @@ def _has_required_term_blocker(issues: list[dict]) -> bool:
 
 def _retry_missing_terms(provider: dict, file: dict, engine: TerminologyEngine,
                          term_records: list[dict], memory: list[dict], units: list[dict],
-                         translations: dict[str, str], progress=lambda _done, _total: None) -> tuple[dict[str, str], int]:
+                         translations: dict[str, str], progress=lambda _done, _total: None, on_wait=None) -> tuple[dict[str, str], int]:
     """Retry only failed machine-translation units with protected terminology.
 
     This is deliberately a targeted retranslation rather than a blind text
@@ -309,7 +370,7 @@ def _retry_missing_terms(provider: dict, file: dict, engine: TerminologyEngine,
         return translations, 0
     retried = translate(provider, TranslationRequest(retry_units, file["source_language"], file["target_language"],
                                                      term_records, memory, preserve_line_breaks=file.get("kind") == "powerpoint",
-                                                     line_groups={u["stable_key"]: paragraph_line_groups(u.get("source_payload") or {}) for u in units}), progress)
+                                                     line_groups={u["stable_key"]: paragraph_line_groups(u.get("source_payload") or {}) for u in units}, on_wait=on_wait), progress)
     fixed = dict(translations)
     repaired = 0
     by_key = {unit["stable_key"]: unit for unit in units}
@@ -335,7 +396,7 @@ def auto_repair_missing_terms(file_id: str) -> dict[str, int]:
     units = db.rows("SELECT * FROM translation_units WHERE file_id=? ORDER BY CAST(stable_key AS INTEGER),stable_key", (file_id,))
     candidates = [unit for unit in units if unit.get("machine_text") and not unit.get("human_text")]
     term_records, engine = _terms(file.get("project_id"), file["source_language"], file["target_language"])
-    memory = db.rows("SELECT source,target FROM translation_memory WHERE project_id IS ? LIMIT 100", (file.get("project_id"),))
+    memory = file_memory.for_file(file_id)
     translations = {unit["stable_key"]: unit["machine_text"] for unit in candidates}
     translations, repaired = _retry_missing_terms(provider, file, engine, term_records, memory, candidates, translations)
     repaired_units = []
@@ -403,12 +464,21 @@ def confirm_manual_term_exceptions(file_id: str) -> dict[str, int]:
 
 
 def run_translation(task_id: str, provider_id: str | None = None) -> None:
-    task = db.row("SELECT * FROM tasks WHERE id=?",(task_id,))
-    if not task or task["status"] != "queued":
-        return
-    file = db.row("SELECT * FROM files WHERE id=?",(task["file_id"],))
-    db.execute("UPDATE tasks SET status='running',progress=0.01,updated_at=? WHERE id=?",(db.utcnow(),task_id))
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not task or task["status"] != "queued":
+            return
+        record = conn.execute("SELECT * FROM files WHERE id=?", (task["file_id"],)).fetchone()
+        if not record or record["status"] == "deleted":
+            conn.execute("UPDATE tasks SET status='cancelled',detail='文件已删除',updated_at=? WHERE id=?", (db.utcnow(), task_id))
+            return
+        file = dict(record)
+        if "preflight_json" in file:
+            file["preflight"] = json.loads(file["preflight_json"] or "{}")
+        conn.execute("UPDATE tasks SET status='running',progress=0.01,updated_at=? WHERE id=?", (db.utcnow(), task_id))
     try:
+        task_progress.start(task_id)
         provider = db.row("SELECT * FROM providers WHERE id=?",(provider_id,)) if provider_id else db.row("SELECT * FROM providers WHERE enabled=1 AND is_default=1 LIMIT 1")
         if not provider:
             raise RuntimeError("没有启用的默认 Provider")
@@ -421,10 +491,14 @@ def run_translation(task_id: str, provider_id: str | None = None) -> None:
                            (db.utcnow(), *image_unit_ids))
                 units = [unit for unit in units if unit["unit_type"] != "office_image_ocr"]
         term_records,engine = _terms(file.get("project_id"),file["source_language"],file["target_language"])
-        memory = db.rows("SELECT source,target FROM translation_memory WHERE project_id IS ? LIMIT 100",(file.get("project_id"),))
+        memory = file_memory.for_file(file['id'])
         pending, protected_map, direct = [],{},{}
-        tm = {m["source_norm"]:m["target"] for m in db.rows("SELECT source_norm,target FROM translation_memory WHERE project_id IS ?",(file.get("project_id"),))}
+        resume = '重试' in task['detail'] or '恢复' in task['detail']
+        retained = {unit['stable_key'] for unit in units if unit.get('human_text') is not None or unit['status']=='confirmed' or resume and unit.get('machine_text') is not None}
+        tm = {m['source_norm']: m['target'] for m in memory}
         for unit in units:
+            if unit['stable_key'] in retained:
+                continue
             remembered = tm.get(normalize(unit["source_text"]))
             if remembered is not None and (file.get("kind") != "powerpoint" or all(remembered.count(c) == unit["source_text"].count(c) for c in ('\n', '\t'))):
                 direct[unit["stable_key"]] = tm[normalize(unit["source_text"])]
@@ -433,28 +507,39 @@ def run_translation(task_id: str, provider_id: str | None = None) -> None:
             pending.append((unit["stable_key"],text))
             protected_map[unit["stable_key"]] = mapping
         def progress(done,total):
+            task_progress.sample(task_id, done=done, total=total)
             db.execute("UPDATE tasks SET progress=?,detail=?,updated_at=? WHERE id=?",(0.05+0.8*(done/max(1,total)),f"已翻译 {done}/{total}",db.utcnow(),task_id))
+        def waiting(message):
+            task_progress.wait(task_id, message)
+            db.execute("UPDATE tasks SET detail=?,updated_at=? WHERE id=? AND status='running'", (message, db.utcnow(), task_id))
         result = direct | (translate(provider,TranslationRequest(pending,file["source_language"],file["target_language"],term_records,memory,
                             preserve_line_breaks=file.get("kind") == "powerpoint",
-                            line_groups={u["stable_key"]: paragraph_line_groups(u.get("source_payload") or {}) for u in units}),progress) if pending else {})
+                            line_groups={u["stable_key"]: paragraph_line_groups(u.get("source_payload") or {}) for u in units},
+                            cache_file_id=file['id'], on_wait=waiting),progress) if pending else {})
         def repair_progress(done, total):
+            task_progress.sample(task_id, stage='quality')
             db.execute("UPDATE tasks SET progress=?,detail=?,updated_at=? WHERE id=?",
                        (0.88 + 0.07 * (done / max(1, total)), f"正在自动修正术语 {done}/{total}", db.utcnow(), task_id))
-        result, repaired = _retry_missing_terms(provider, file, engine, term_records, memory, units, result, repair_progress)
+        new_units = [unit for unit in units if unit['stable_key'] not in retained]
+        result, repaired = _retry_missing_terms(provider, file, engine, term_records, memory, new_units, result, repair_progress, waiting)
         with db.connect() as conn:
             for unit in units:
+                if unit['stable_key'] in retained:
+                    continue
                 translated = engine.restore(result[unit["stable_key"]],protected_map.get(unit["stable_key"],{}))
                 issues = _qa_issues(unit, engine, translated)
                 status = "terminology_issue" if any(x["code"]=="TERM_MISSING" for x in issues) else "pending_review"
                 conn.execute("UPDATE translation_units SET machine_text=?,status=?,qa_json=?,revision=revision+1,updated_at=? WHERE id=?",
                              (translated,status,json.dumps(issues,ensure_ascii=False),db.utcnow(),unit["id"]))
-            conn.execute("UPDATE files SET status='review',error=NULL,updated_at=? WHERE id=?",(db.utcnow(),file["id"]))
+            conn.execute("UPDATE files SET status='building',error=NULL,updated_at=? WHERE id=?",(db.utcnow(),file["id"]))
             detail = "翻译完成，等待校对" + (f"；已自动修正 {repaired} 条术语" if repaired else "")
+            conn.execute("UPDATE tasks SET progress=.96,detail='正在生成完整文件和预览',updated_at=? WHERE id=?",(db.utcnow(),task_id))
+        task_progress.sample(task_id, stage='building')
+        refresh_machine_version(file["id"])
+        with db.connect() as conn:
+            conn.execute("UPDATE files SET status='review',error=NULL,updated_at=? WHERE id=?",(db.utcnow(),file['id']))
             conn.execute("UPDATE tasks SET status='completed',progress=1,detail=?,updated_at=? WHERE id=?",(detail,db.utcnow(),task_id))
-        try:
-            refresh_machine_version(file["id"])
-        except Exception as exc:
-            db.execute("UPDATE files SET error=?,updated_at=? WHERE id=?", (f"校对预览生成失败：{exc}", db.utcnow(), file["id"]))
+        task_progress.sample(task_id, stage='completed')
     except Exception as exc:
         db.execute("UPDATE tasks SET status='failed',detail=?,updated_at=? WHERE id=?",(str(exc),db.utcnow(),task_id))
         db.execute("UPDATE files SET status='failed',error=?,updated_at=? WHERE id=?",(str(exc),db.utcnow(),file["id"]))
@@ -469,6 +554,8 @@ def run_translation(task_id: str, provider_id: str | None = None) -> None:
 @serialized
 def publish(file_id: str) -> str:
     file = db.row("SELECT * FROM files WHERE id=?",(file_id,))
+    if not file or file["status"] == "deleted":
+        raise RuntimeError("文件已删除，请先在教材项目中恢复")
     source_v = _version(file_id,"working") or _version(file_id,"original")
     source = Path(source_v["path"])
     units = release_qa_units(file_id, persist=True)
@@ -476,6 +563,10 @@ def publish(file_id: str) -> str:
     if blockers:
         raise RuntimeError(f"仍有 {len(blockers)} 个阻止发布的 QA 问题")
     reviewed = _version(file_id, "review")
+    if is_word_text_review(reviewed):
+        # Include the latest saved units even before the preview worker runs.
+        refresh_machine_version(file_id, prepare_preview=False)
+        reviewed = _version(file_id, "review")
     destination = file_dir(file_id)/"published"/db.new_id()
     if reviewed:
         destination.mkdir(parents=True, exist_ok=True)

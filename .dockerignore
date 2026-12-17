@@ -28,3 +28,23 @@ tests/
 docs/
 HANDOFF.md
 test.py
+
+# SITRAIN local state and credential-bearing teacher packages.
+sitrain_data/
+teacher_packages/
+build_portable*/
+.work_pytest*/
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+teacher-config.json
+relay-tokens*.json
+*.pem
+*.key
+*.zip
+*.7z

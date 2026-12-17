@@ -1,3 +1,5 @@
+> 本文件保留上游 LinguaHaru 中文介绍。本仓库的 SITRAIN 平台入口、功能范围和启动方法见 [README.md](README.md)。
+
 <div align="center">
   <img src="assets/img/ico.png" alt="LinguaHaru" height="180" />
 

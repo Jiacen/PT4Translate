@@ -87,7 +87,7 @@ async function showWordReview(id,page,ticket){
     const imageUrl=`/api/files/${id}/preview/${page}?version_id=${encodeURIComponent(objects.version_id)}`;
     const stage=$('#word-preview-stage');
     const syncReview=Boolean(activeFileDetail?.sync_review&&!activeFileDetail.sync_review.sync_review_confirmed);
-    stage.innerHTML=`<div class="ppt-canvas" style="aspect-ratio:${objects.width}/${objects.height}"><img id="word-preview-image" alt="Word 第 ${page} 页预览" src="${imageUrl}"><div class="ppt-hit-layer" id="word-hit-layer" hidden>${objects.objects.map(object=>`<button type="button" class="ppt-hit text" data-unit-id="${object.unit_id}" title="${syncReview?'查看':'编辑'}：${esc(object.name)}" aria-label="${syncReview?'查看':'编辑'} Word 文本：${esc(object.name)}" style="left:${object.box[0]*100}%;top:${object.box[1]*100}%;width:${object.box[2]*100}%;height:${object.box[3]*100}%"></button>`).join('')}</div></div><p>${syncReview?'这是同步后 Word 校验版。带 ● 的页已替换 PPT 图片，请重点检查图片内容、裁剪和分页；确认无误后使用顶部“确认同步后 Word 交付”。':'点击页面中的文字块即可编辑。嵌入的幻灯片图片将在配套 PPT 校对并完成同步后更新。'}</p>`;
+    stage.innerHTML=`<div class="ppt-canvas" style="aspect-ratio:${objects.width}/${objects.height}"><img id="word-preview-image" alt="Word 第 ${page} 页预览" src="${imageUrl}"><div class="ppt-hit-layer" id="word-hit-layer" hidden>${objects.objects.map(object=>`<button type="button" class="ppt-hit text" data-unit-id="${object.unit_id}" title="${syncReview?'查看':'编辑'}：${esc(object.name)}" aria-label="${syncReview?'查看':'编辑'} Word 文本：${esc(object.name)}" style="left:${object.box[0]*100}%;top:${object.box[1]*100}%;width:${object.box[2]*100}%;height:${object.box[3]*100}%"></button>`).join('')}</div></div><p>${syncReview?'这是同步后 Word 校验版。带 ● 的页已替换 PPT 图片，请重点检查图片内容、裁剪和分页；确认无误后使用顶部“确认同步后 Word 交付”。':activeFileDetail.status==='published'?'已发布版本只读；请点击顶部“继续校对”后修改，保存后可再次发布。':'点击页面中的文字块即可编辑。嵌入的幻灯片图片将在配套 PPT 校对并完成同步后更新。'}</p>`;
     applyReviewZoom(stage);
     const image=$('#word-preview-image');
     image.onload=()=>{$('#word-hit-layer').hidden=false};
@@ -126,26 +126,35 @@ function renderWordReviewPanel(){
   const syncReview=Boolean(activeFileDetail?.sync_review&&!activeFileDetail.sync_review.sync_review_confirmed);
   if(!selected){panel.innerHTML=`<div class="ppt-editor-heading"><b>Word 文本校对</b><span>${wordReviewUnits.length} 条可编辑内容</span></div><p>请先点击左侧 Word 页面中的正文文字。这里会显示对应原文、译文和术语操作。</p>`;return}
   if(syncReview){panel.innerHTML=`<div class="ppt-editor-heading"><b>同步后 Word 校验</b><span>只读</span></div><label>原文<div class="source" style="max-height:180px;overflow:auto">${esc(selected.source_text)}</div></label><label>当前译文<div class="source" style="max-height:260px;overflow:auto">${esc(selected.human_text??selected.machine_text??'')}</div></label><p>此阶段用于检查 PPT 图片替换后的版面。若需修改正文译文，请返回原 Word 校对版本修改后重新执行图片更新。</p>`;return}
-  panel.innerHTML=`<div class="ppt-editor-heading"><b>Word 文本校对</b><span>${esc(selected.status)}</span></div><label>原文<div class="source" style="max-height:180px;overflow:auto">${esc(selected.source_text)}</div></label><label>译文<textarea id="word-unit-text" rows="12" maxlength="20000">${esc(selected.human_text??selected.machine_text??'')}</textarea></label><div class="ppt-assist-actions"><button id="word-unit-save">保存修改</button><button id="word-unit-confirm" class="primary">确认并写入翻译记忆</button><button id="word-add-glossary">加入全局术语库</button></div><div id="word-glossary-form"></div><small>术语请填写词或短语；整段内容应保存为译文或确认到翻译记忆。</small>`;
-  $('#word-unit-save').onclick=()=>saveWordUnit(false);
-  $('#word-unit-confirm').onclick=()=>saveWordUnit(true);
+  if(activeFileDetail.status==='published'){
+    panel.innerHTML=`<div class="ppt-editor-heading"><b>Word 文本校对</b><span>已发布 · 只读</span></div><label>原文<div class="source">${esc(selected.source_text)}</div></label><label>当前译文<div class="source">${esc(selected.human_text??selected.machine_text??'')}</div></label><p>请点击顶部“继续校对”后修改，保存后可再次发布。</p>`;
+    return;
+  }
+  panel.innerHTML=`<div class="ppt-editor-heading"><b>Word 文本校对</b><span>${esc(selected.status)}</span></div><label>原文<div class="source" style="max-height:180px;overflow:auto">${esc(selected.source_text)}</div></label><label>译文<textarea id="word-unit-text" rows="12" maxlength="20000">${esc(selected.human_text??selected.machine_text??'')}</textarea></label><div class="ppt-assist-actions"><button id="word-unit-save">保存修改</button><button id="word-file-replace" class="primary">查找并替换（仅当前文件）</button><button id="word-add-glossary">加入全局术语库</button></div><div id="word-glossary-form"></div><small>当前文件统一用词请使用查找替换；跨文件的规范译法请明确加入术语表。</small>`;
+  $('#word-unit-save').onclick=()=>saveWordUnit();
+  $('#word-file-replace').onclick=()=>openFileReplace();
+  $('#word-unit-text').oninput=()=>{reviewDirty=true};
   $('#word-add-glossary').onclick=()=>openWordGlossary(selected);
 }
 
-function selectWordUnit(unitId){wordSelectedUnitId=unitId;renderWordReviewPanel()}
+function selectWordUnit(unitId){if(unitId!==wordSelectedUnitId&&!leaveReviewEdit())return;wordSelectedUnitId=unitId;renderWordReviewPanel()}
 
-async function saveWordUnit(confirm){
+async function saveWordUnit(){
+  if(reviewSaving)return;
   const selected=wordSelectedUnit(), field=$('#word-unit-text');
   if(!selected||!field)return;
   const text=field.value.trim();
   if(!text)return toast('译文不能为空',true);
+  const fileId=activeFile,page=activePage;
+  reviewSaving=true;
   try{
-    const saved=await api(`/api/units/${selected.id}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({human_text:text,status:confirm?'confirmed':'modified',revision:selected.revision})});
+    const saved=await api(`/api/units/${selected.id}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({human_text:text,status:'modified',revision:selected.revision})});
+    reviewDirty=false;
     wordReviewUnits=wordReviewUnits.map(unit=>unit.id===saved.id?saved:unit);
-    toast(confirm?'已确认并写入翻译记忆，正在更新 Word 预览':'已保存，正在更新 Word 预览');
+    toast('已保存当前译文，正在更新 Word 预览');
     renderWordReviewPanel();
-    window.setTimeout(()=>showWordReview(activeFile,activePage,++reviewRequest),800);
-  }catch(error){toast(error.message,true)}
+    window.setTimeout(()=>{if(activeFile===fileId&&!reviewDirty&&!reviewSaving)showWordReview(fileId,page,++reviewRequest)},800);
+  }catch(error){toast(error.message,true)}finally{reviewSaving=false}
 }
 
 function openWordGlossary(unit){
@@ -219,40 +228,9 @@ async function loadReviewAssist(object){
   try{
     const context=await api(`/api/files/${reviewData.fileId}/pages/${reviewData.page}/review-context?object_id=${encodeURIComponent(object.id)}`);
     if(reviewSelection!==object||!$('#ppt-review-assist'))return;
-    if(!context.trusted){
-      area.innerHTML=`<b>校对辅助</b><p>${esc(context.reason)} 如需沉淀为术语，可手工填写英中词对。</p><button id="ppt-add-glossary">加入全局术语库</button>`;
-      $('#ppt-add-glossary').onclick=()=>openReviewGlossary({source:'',target:''});
-      return;
-    }
-    const memoryLabel=context.memory_scope==='project'?'加入项目翻译记忆':'加入本地翻译记忆';
-    area.innerHTML=`<b>校对辅助</b><p>已可靠关联原文：<code>${esc(context.source)}</code></p><div class="ppt-assist-actions"><button id="ppt-apply-source">应用到本文件的同源文本</button><button id="ppt-save-memory">${memoryLabel}</button><button id="ppt-add-glossary">加入全局术语库</button></div><small>批量应用只匹配原文完全一致且可定位的文本，不会影响其他文件。</small>`;
-    $('#ppt-apply-source').onclick=()=>applySameSource(object);
-    $('#ppt-save-memory').onclick=()=>saveReviewMemory(object);
+    area.innerHTML=`<b>统一用词</b>${context.trusted?`<p>原文：<code>${esc(context.source)}</code></p>`:''}<div class="ppt-assist-actions"><button type="button" onclick="openFileReplace()">查找并替换（仅当前文件）</button><button id="ppt-add-glossary">加入全局术语库</button></div><small>当前文件统一用词请先保存，再查找替换；跨文件的规范译法请明确加入术语表。</small>`;
     $('#ppt-add-glossary').onclick=()=>openReviewGlossary(context);
   }catch(error){area.textContent=`校对辅助暂不可用：${error.message}`}
-}
-
-function reviewActionReady(){
-  if(reviewDirty){toast('请先保存当前修改后再执行校对辅助操作',true);return false}
-  if(reviewSaving){toast('正在保存，请稍候');return false}
-  return Boolean(reviewData&&reviewSelection);
-}
-
-async function applySameSource(object){
-  if(!reviewActionReady())return;
-  try{
-    const result=await api(`/api/files/${reviewData.fileId}/pages/${reviewData.page}/apply-same-source`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base_version:reviewData.version_id,object_id:object.id})});
-    toast(`已应用到 ${result.applied} 处同源文本${result.skipped?`；跳过 ${result.skipped} 处无法可靠定位的文本`:''}`);
-    await refreshAll();await showEditablePreview(reviewData.fileId,reviewData.page);
-  }catch(error){toast(error.message,true)}
-}
-
-async function saveReviewMemory(object){
-  if(!reviewActionReady())return;
-  try{
-    const result=await api(`/api/files/${reviewData.fileId}/pages/${reviewData.page}/translation-memory`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base_version:reviewData.version_id,object_id:object.id})});
-    toast(`已加入${result.scope==='project'?'项目':'本地'}翻译记忆`);
-  }catch(error){toast(error.message,true)}
 }
 
 function openReviewGlossary(context){

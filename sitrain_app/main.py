@@ -12,27 +12,30 @@ from pathlib import Path
 
 from PIL import Image
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __build__, __release__, __version__, db
+from . import task_progress, file_memory
+from . import file_replace
 from .config import ROOT, ensure_data_dirs
 from .documents import render_preview, word_page_objects
 from .ppt_review import page_objects
 from .review_versions import (apply_same_source, current_version, preview_source, reopen_review,
-                              review_context, save_edit, save_review_memory, serialized)
+                              review_context, save_edit, save_review_memory, serialized, sync_review_available, is_word_text_review)
 from .glossary_excel import export_global_terms, parse_global_terms
 from .pipeline import (add_version, auto_repair_missing_terms, confirm_manual_term_exceptions, prepare_file, publish, refresh_machine_version,
                        release_qa_units, revalidate_terminology_qa, run_translation, schedule_project_translation,
-                       schedule_translation, start_automatic_translation, start_project_translation)
+                       schedule_translation, start_automatic_translation, start_project_translation, retry_chapter_translation)
 from .providers import ProviderError, TranslationRequest, translate
 from .storage import checksum, file_dir, safe_filename, save_upload, upload_checksum
-from .sync import (_latest, apply_sync, create_mappings, pending_review,
+from .sync import (_latest, apply_sync, create_mappings, pending_review, chapter_needs_sync,
                    save_mapping_decision, sync_needs_apply, word_page_index)
 from .terminology import normalize
 from .teacher_config import configure_teacher_provider
+from .file_lifecycle import restore_file, trash_file
 
 STATIC = Path(__file__).parent/"static"
 SOURCE_LANGUAGES = {"auto", "Chinese", "English", "German", "French", "Italian", "Spanish"}
@@ -47,7 +50,7 @@ async def lifespan(_app: FastAPI):
     ensure_data_dirs(); db.init_db()
     configure_teacher_provider()
     for task in db.rows("""SELECT t.id FROM tasks t LEFT JOIN files f ON f.id=t.file_id
-                         WHERE t.status='queued' AND t.task_type='translate' AND f.project_id IS NULL"""):
+                         WHERE t.status='queued' AND t.task_type='translate' AND f.project_id IS NULL AND f.status<>'deleted'"""):
         schedule_translation(task["id"])
     for file in db.rows("SELECT id FROM files WHERE status='preflight'"):
         threading.Thread(target=prepare_file,args=(file["id"],),daemon=True).start()
@@ -56,13 +59,34 @@ async def lifespan(_app: FastAPI):
     for project in db.rows("SELECT id FROM projects WHERE workflow_status='translating'"):
         # Queued tasks are the one already-released chapter; submit those first.
         for task in db.rows("""SELECT t.id FROM tasks t JOIN files f ON f.id=t.file_id
-                             WHERE f.project_id=? AND t.status='queued' AND t.task_type='translate'""", (project["id"],)):
+                             WHERE f.project_id=? AND f.status<>'deleted' AND t.status='queued' AND t.task_type='translate'""", (project["id"],)):
             schedule_translation(task["id"])
         schedule_project_translation(project["id"])
     yield
 
 
-app = FastAPI(title="SITRAIN 教材智能翻译与校对平台",version=__version__,lifespan=lifespan)
+def require_active_resources(request: Request):
+    """A stale tab must not edit, translate or download a removed file."""
+    if request.url.path.endswith("/restore") or request.method == "DELETE":
+        return
+    params = request.path_params
+    file_ids = [params["file_id"]] if "file_id" in params else []
+    for parameter, table in (("unit_id", "translation_units"), ("version_id", "file_versions")):
+        if parameter in params:
+            record = db.row(f"SELECT file_id FROM {table} WHERE id=?", (params[parameter],))
+            if record:
+                file_ids.append(record["file_id"])
+    if "mapping_id" in params:
+        record = db.row("SELECT ppt_file_id,word_file_id FROM ppt_word_mappings WHERE id=?", (params["mapping_id"],))
+        if record:
+            file_ids.extend((record["ppt_file_id"], record["word_file_id"]))
+    for file_id in file_ids:
+        if db.row("SELECT id FROM files WHERE id=? AND status='deleted'", (file_id,)):
+            raise HTTPException(410, "此文件已删除，可在教材项目的“已删除文件”中恢复")
+
+
+app = FastAPI(title="SITRAIN 教材智能翻译与校对平台",version=__version__,lifespan=lifespan,
+              dependencies=[Depends(require_active_resources)])
 
 
 @app.middleware('http')
@@ -143,6 +167,13 @@ class MappingPatch(BaseModel):
     confirmed: bool = True
 
 
+class FileReplaceIn(BaseModel):
+    find_text: str = Field(min_length=1, max_length=1000)
+    replace_text: str = Field(max_length=2000)
+    case_sensitive: bool = True
+    preview_token: str | None = Field(default=None, min_length=64, max_length=64)
+
+
 class MappingDecision(BaseModel):
     slide_number: int | None = Field(default=None, ge=1)
     keep_original: bool = False
@@ -166,6 +197,8 @@ def _chapter_sync_gate(chapter_id: str, files: list[dict]) -> dict | None:
     # A paired Word without embedded pictures has nothing to synchronize.
     if (word.get("preflight") or {}).get("images") == 0:
         return None
+    if not chapter_needs_sync(chapter_id, word['id']):
+        return None
     sync = db.row("SELECT * FROM file_versions WHERE file_id=? AND version_type='sync_review' ORDER BY sequence DESC LIMIT 1",
                   (word["id"],))
     if not sync or sync_needs_apply(chapter_id, sync):
@@ -181,7 +214,9 @@ def _project_teacher_status(project: dict) -> dict:
     Internal extraction, OCR and worker phases deliberately stay out of this
     contract; troubleshooting remains available through per-file errors.
     """
-    files = db.rows("SELECT * FROM files WHERE project_id=?", (project["id"],))
+    files = db.rows("SELECT * FROM files WHERE project_id=? AND status<>'deleted'", (project["id"],))
+    if not files:
+        return {"code": "waiting_files", "label": "等待上传", "action": "请导入教材文件，或从已删除文件中恢复。"}
     if any(file["status"] == "preflight" for file in files):
         return {"code": "organizing", "label": "正在整理文件", "action": "请稍候，系统正在整理教材文件。"}
     if project.get("workflow_status") == "structure_review":
@@ -196,7 +231,7 @@ def _project_teacher_status(project: dict) -> dict:
             return gate
     running = db.row("""SELECT c.position,c.name FROM tasks t JOIN files f ON f.id=t.file_id
                      JOIN chapters c ON c.id=f.chapter_id
-                     WHERE f.project_id=? AND t.status IN ('queued','running')
+                     WHERE f.project_id=? AND f.status<>'deleted' AND t.status IN ('queued','running')
                      ORDER BY c.position LIMIT 1""", (project["id"],))
     if running:
         return {"code": "translating", "label": "翻译中", "action": f"正在翻译第 {int(running['position']) + 1} 章：{running['name']}。"}
@@ -224,11 +259,17 @@ def health():
 
 @app.get("/api/dashboard")
 def dashboard():
-    return {"projects":db.rows("SELECT p.*,(SELECT COUNT(*) FROM chapters c WHERE c.project_id=p.id) chapter_count FROM projects p ORDER BY updated_at DESC"),
-            "files":db.rows("SELECT * FROM files ORDER BY updated_at DESC LIMIT 100"),
-            "tasks":db.rows("SELECT t.*,f.original_name,f.extension,f.kind FROM tasks t LEFT JOIN files f ON f.id=t.file_id WHERE t.status IN ('queued','running') ORDER BY t.created_at LIMIT 50"),
+    result = {"projects":db.rows("SELECT p.*,(SELECT COUNT(*) FROM chapters c WHERE c.project_id=p.id) chapter_count FROM projects p ORDER BY updated_at DESC"),
+            "files":db.rows("SELECT * FROM files WHERE status<>'deleted' ORDER BY updated_at DESC LIMIT 100"),
+            "tasks":db.rows("SELECT t.*,f.original_name,f.extension,f.kind FROM tasks t LEFT JOIN files f ON f.id=t.file_id WHERE t.status IN ('queued','running') AND (f.id IS NULL OR f.status<>'deleted') ORDER BY t.created_at LIMIT 50"),
             "counts":{"pending_review":db.scalar("SELECT COUNT(*) FROM files WHERE status='review'"),
                       "published":db.scalar("SELECT COUNT(*) FROM files WHERE status='published'")}}
+    for task in result['tasks']:
+        task['runtime'] = task_progress.describe(task)
+    for file in result['files']:
+        if file['status'] not in {'review', 'published', 'failed'}:
+            file['translation_progress'] = task_progress.for_file(file['id'])
+    return result
 
 
 @app.post("/api/projects")
@@ -243,23 +284,31 @@ def project_create(body: ProjectIn):
 def project_get(project_id: str):
     project = db.row("SELECT * FROM projects WHERE id=?",(project_id,))
     if not project: raise HTTPException(404,"教材项目不存在")
+    project["deleted_file_count"] = db.scalar("SELECT COUNT(*) FROM files WHERE project_id=? AND status='deleted'", (project_id,))
     project["teacher_status"] = _project_teacher_status(project)
     project["chapters"] = db.rows("SELECT * FROM chapters WHERE project_id=? ORDER BY position,created_at",(project_id,))
     for chapter in project["chapters"]:
-        chapter["files"] = db.rows("SELECT * FROM files WHERE chapter_id=? ORDER BY created_at",(chapter["id"],))
+        chapter["files"] = db.rows("SELECT * FROM files WHERE chapter_id=? AND status<>'deleted' ORDER BY created_at",(chapter["id"],))
         for file in chapter["files"]:
+            if file['status'] not in {'review', 'published', 'failed'}:
+                file['translation_progress'] = task_progress.for_file(file['id'])
             review = db.row("SELECT * FROM file_versions WHERE file_id=? AND version_type='sync_review' ORDER BY sequence DESC LIMIT 1", (file["id"],))
-            if review:
+            if review and sync_review_available(file["id"], review):
                 file["sync_review"] = {"id": review["id"], **(review.get("metadata") or {})}
         statuses = [file["status"] for file in chapter["files"]]
         active_count = db.scalar("""SELECT COUNT(*) FROM tasks t JOIN files f ON f.id=t.file_id
-                                  WHERE f.chapter_id=? AND t.status IN ('queued','running')""", (chapter["id"],))
+                                  WHERE f.chapter_id=? AND f.status<>'deleted' AND t.status IN ('queued','running')""", (chapter["id"],))
         if any(status == "preflight" for status in statuses):
             chapter["teacher_status"] = {"code":"organizing", "label":"正在整理文件", "action":"请稍候"}
         elif any(status == "failed" for status in statuses):
             chapter["teacher_status"] = {"code":"needs_attention", "label":"需要处理", "action":"请查看原因后重试或跳过"}
         elif active_count:
-            chapter["teacher_status"] = {"code":"translating", "label":"翻译中", "action":"系统正在生成初稿"}
+            task = db.row("""SELECT t.detail FROM tasks t JOIN files f ON f.id=t.file_id
+                             WHERE f.chapter_id=? AND f.status<>'deleted' AND t.status IN ('queued','running')
+                             ORDER BY CASE t.status WHEN 'running' THEN 0 ELSE 1 END,t.updated_at DESC LIMIT 1""", (chapter['id'],))
+            detail = (task or {}).get('detail') or '系统正在生成初稿'
+            waiting = '接口' in detail and any(word in detail for word in ('等待', '排队'))
+            chapter["teacher_status"] = {"code":"translating", "label":"等待接口额度" if waiting else "翻译中", "action":detail}
         elif statuses and all(status == "published" for status in statuses):
             chapter["teacher_status"] = _chapter_sync_gate(chapter["id"], chapter["files"]) or {"code":"download", "label":"可下载", "action":"本章已完成"}
         elif any(status == "review" for status in statuses):
@@ -267,6 +316,25 @@ def project_get(project_id: str):
         else:
             chapter["teacher_status"] = {"code":"waiting_start", "label":"等待开始", "action":"等待前一章完成翻译"}
     return project
+
+
+@app.delete("/api/projects/{project_id}/files/{file_id}")
+def project_file_delete(project_id: str, file_id: str):
+    return trash_file(project_id, file_id)
+
+
+@app.get("/api/projects/{project_id}/deleted-files")
+def project_deleted_files(project_id: str):
+    if not db.row("SELECT id FROM projects WHERE id=?", (project_id,)):
+        raise HTTPException(404, "教材项目不存在")
+    return {"files": db.rows("""SELECT f.id,f.original_name,f.extension,t.chapter_name,t.deleted_at
+                              FROM files f JOIN file_trash t ON t.file_id=f.id
+                              WHERE f.project_id=? AND f.status='deleted' ORDER BY t.deleted_at DESC""", (project_id,))}
+
+
+@app.post("/api/projects/{project_id}/files/{file_id}/restore")
+def project_file_restore(project_id: str, file_id: str):
+    return restore_file(project_id, file_id)
 
 
 @app.post("/api/projects/{project_id}/chapters")
@@ -285,7 +353,7 @@ def project_structure_update(project_id: str, body: ProjectStructureIn):
         raise HTTPException(404, "教材项目不存在")
     if project.get("workflow_status") == "translating":
         raise HTTPException(409, "项目已经开始翻译；请先完成当前翻译章节后再调整后续结构")
-    files = db.rows("SELECT id FROM files WHERE project_id=?", (project_id,))
+    files = db.rows("SELECT id FROM files WHERE project_id=? AND status<>'deleted'", (project_id,))
     valid_ids = {file["id"] for file in files}
     assigned = [file_id for chapter in body.chapters for file_id in chapter.file_ids]
     if len(assigned) != len(set(assigned)) or set(assigned) != valid_ids:
@@ -318,6 +386,14 @@ def project_translate_start(project_id: str):
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc
     return project_get(project_id)
+
+
+@app.post('/api/chapters/{chapter_id}/retry-translation')
+def chapter_retry_translation(chapter_id: str):
+    try:
+        return retry_chapter_translation(chapter_id)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.post("/api/files/upload")
@@ -380,7 +456,7 @@ async def _import_package(project_id: str, background: BackgroundTasks,
     # renaming cannot accidentally turn an unchanged file into a new task.
     originals = db.rows("""SELECT f.*, v.checksum AS original_checksum FROM files f
                          LEFT JOIN file_versions v ON v.file_id=f.id AND v.version_type='original'
-                         WHERE f.project_id=? ORDER BY f.created_at""", (project_id,))
+                         WHERE f.project_id=? AND f.status<>'deleted' ORDER BY f.created_at""", (project_id,))
     by_name: dict[str, list[dict]] = {}
     for file in originals:
         by_name.setdefault(file["original_name"].casefold(), []).append(file)
@@ -445,7 +521,7 @@ def file_get(file_id: str):
     if not item: raise HTTPException(404,"文件不存在")
     item["versions"]=db.rows("SELECT id,version_type,sequence,size,checksum,metadata_json,created_at FROM file_versions WHERE file_id=? ORDER BY created_at",(file_id,))
     review = db.row("SELECT * FROM file_versions WHERE file_id=? AND version_type='sync_review' ORDER BY sequence DESC LIMIT 1", (file_id,))
-    if review:
+    if review and sync_review_available(file_id, review):
         item["sync_review"] = {"id": review["id"], **(review.get("metadata") or {})}
     item["unit_counts"]={r["status"]:r["n"] for r in db.rows("SELECT status,COUNT(*) n FROM translation_units WHERE file_id=? GROUP BY status",(file_id,))}
     return item
@@ -510,6 +586,24 @@ def file_reopen_review(file_id: str):
     return reopen_review(file_id)
 
 
+@app.post('/api/files/{file_id}/replace/preview')
+def file_replace_preview(file_id: str, body: FileReplaceIn):
+    try:
+        return file_replace.preview(file_id, body.find_text, body.replace_text, body.case_sensitive)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        raise HTTPException(422, '无法读取当前文件进行替换；原文件和已有版本已保留') from exc
+
+
+@app.post('/api/files/{file_id}/replace/apply')
+def file_replace_apply(file_id: str, body: FileReplaceIn):
+    if not body.preview_token:
+        raise HTTPException(422, '请先预览替换结果')
+    try:
+        return file_replace.apply(file_id, body.find_text, body.replace_text, body.case_sensitive, body.preview_token)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        raise HTTPException(422, '本次替换未完成；请重新打开文件检查，已有发布版本保持不变') from exc
+
+
 @app.patch("/api/files/{file_id}/pages/{page_number}/text")
 def ppt_text(file_id: str, page_number: int, body: PptTextPatch):
     return save_edit(file_id, page_number, body.object_id, body.base_version, paragraphs=body.paragraphs)
@@ -538,16 +632,20 @@ def ppt_save_review_memory(file_id: str, page_number: int, body: ReviewObjectAct
 def unit_patch(unit_id: str,body: UnitPatch,background: BackgroundTasks):
     current=db.row("SELECT * FROM translation_units WHERE id=?",(unit_id,))
     if not current: raise HTTPException(404,"翻译单元不存在")
-    if db.row("SELECT id FROM file_versions WHERE file_id=? AND version_type='review'", (current['file_id'],)):
+    if db.row("SELECT id FROM files WHERE id=? AND status='deleted'", (current["file_id"],)):
+        raise HTTPException(410, "文件已删除，请先在教材项目中恢复")
+    file = db.row("SELECT * FROM files WHERE id=?", (current['file_id'],))
+    if file['kind'] == 'word' and file['status'] != 'review':
+        raise HTTPException(409, "Word 已发布，请先点击“继续校对”再修改")
+    review = db.row("SELECT * FROM file_versions WHERE file_id=? AND version_type='review' ORDER BY sequence DESC LIMIT 1", (current['file_id'],))
+    if review and not is_word_text_review(review):
         raise HTTPException(409, "请在页面内编辑，避免覆盖已有的原位校对修改")
     if current["revision"]!=body.revision: raise HTTPException(409,"该译文已被其他修改更新，请刷新后重试")
     text=body.human_text if body.human_text is not None else current.get("human_text")
     status=body.status or ("modified" if body.human_text is not None else current["status"])
     db.execute("UPDATE translation_units SET human_text=?,status=?,revision=revision+1,updated_at=? WHERE id=?",(text,status,db.utcnow(),unit_id))
     if status=="confirmed" and text:
-        file=db.row("SELECT project_id FROM files WHERE id=?",(current["file_id"],))
-        db.execute("INSERT INTO translation_memory(id,project_id,source_norm,source,target,origin_unit_id,approved_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,source_norm) DO UPDATE SET target=excluded.target,origin_unit_id=excluded.origin_unit_id,approved_at=excluded.approved_at",
-                   (db.new_id(),file.get("project_id"),normalize(current["source_text"]),current["source_text"],text,unit_id,db.utcnow()))
+        file_memory.remember(current['file_id'], current['source_text'], text, unit_id)
     background.add_task(refresh_machine_version, current["file_id"])
     return db.row("SELECT * FROM translation_units WHERE id=?",(unit_id,))
 
@@ -634,11 +732,25 @@ def provider_save(provider_id: str,body: ProviderIn):
     activate = bool(body.enabled and body.is_default)
     if activate and not key:
         raise HTTPException(422,"请先填写 API Key，才能设为当前翻译服务")
+    settings = dict(body.config)
+    if body.protocol == 'qwen_mt':
+        limits = {'rpm': (1,60000,60), 'tpm': (1000,100000000,18000), 'concurrency': (1,8,4), 'max_output_tokens': (256,8192,8192)}
+        for name, (lower, upper, default) in limits.items():
+            value = settings.get(name, default)
+            try:
+                parsed = int(value)
+                valid = not isinstance(value, bool) and float(value) == parsed and lower <= parsed <= upper
+            except (ValueError, TypeError, OverflowError):
+                valid = False
+            if not valid:
+                labels = {'rpm':'每分钟请求次数','tpm':'每分钟 Token 预算','concurrency':'文件内并发数','max_output_tokens':'单次译文长度上限'}
+                raise HTTPException(422, f'{labels[name]}必须为 {lower}～{upper} 范围内的整数')
+            settings[name] = parsed
     with db.connect() as conn:
         if activate:
             conn.execute("UPDATE providers SET enabled=0,is_default=0 WHERE id<>?",(provider_id,))
         conn.execute("UPDATE providers SET name=?,protocol=?,base_url=?,api_key=?,model=?,enabled=?,is_default=?,is_fallback=?,config_json=?,updated_at=? WHERE id=?",
-                     (body.name,body.protocol,body.base_url,key,body.model,int(activate),int(activate),int(body.is_fallback),json.dumps(body.config,ensure_ascii=False),db.utcnow(),provider_id))
+                     (body.name,body.protocol,body.base_url,key,body.model,int(activate),int(activate),int(body.is_fallback),json.dumps(settings,ensure_ascii=False),db.utcnow(),provider_id))
     return {"ok":True}
 
 
@@ -754,7 +866,9 @@ async def glossary_import(upload: UploadFile = File(...)):
 
 @app.post("/api/chapters/{chapter_id}/sync/map")
 def sync_map(chapter_id: str):
-    try: return {"mappings":create_mappings(chapter_id)}
+    try:
+        mappings = create_mappings(chapter_id)
+        return {"mappings": mappings, 'no_sync_required': not mappings}
     except RuntimeError as exc: raise HTTPException(409,str(exc)) from exc
 
 
@@ -776,6 +890,8 @@ def sync_review_confirm(file_id: str):
     if not version:
         raise HTTPException(409, "当前 Word 没有待确认的同步后校验版")
     file = db.row("SELECT * FROM files WHERE id=?", (file_id,))
+    if file['status'] != 'published' or not sync_review_available(file_id, version):
+        raise HTTPException(409, "Word 正在校对或同步版本已过期，请先完成校对发布并重新生成同步 Word")
     if file and file.get("chapter_id") and sync_needs_apply(file["chapter_id"], version):
         raise HTTPException(409, "图片对应关系尚未全部确认，或已发生变化；请完成确认并重新生成同步 Word")
     metadata = version.get("metadata") or {}
@@ -786,7 +902,7 @@ def sync_review_confirm(file_id: str):
 
 
 def _chapter_delivery_versions(chapter_id: str) -> list[dict]:
-    files = db.rows("SELECT * FROM files WHERE chapter_id=?", (chapter_id,))
+    files = db.rows("SELECT * FROM files WHERE chapter_id=? AND status<>'deleted'", (chapter_id,))
     gate = _chapter_sync_gate(chapter_id, files)
     if gate and gate["code"] == "mapping":
         raise HTTPException(409, "本章尚未确认 Word 图片与 PPT 页的对应关系；请先点击“确认图文对应”")
@@ -795,6 +911,8 @@ def _chapter_delivery_versions(chapter_id: str) -> list[dict]:
     versions = []
     for file in files:
         sync = db.row("SELECT * FROM file_versions WHERE file_id=? AND version_type='sync_review' ORDER BY sequence DESC LIMIT 1", (file["id"],))
+        if sync and not sync_review_available(file["id"], sync):
+            sync = None
         if sync and not (sync.get("metadata") or {}).get("sync_review_confirmed"):
             raise HTTPException(409, f"{file['original_name']} 的 PPT 图片更新后尚未校验，请先打开 Word 完成“确认同步后 Word 交付”")
         if sync and (sync.get("metadata") or {}).get("sync_review_confirmed"):

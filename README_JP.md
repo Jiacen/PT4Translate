@@ -1,3 +1,5 @@
+> This is the upstream LinguaHaru introduction. For this repository's SITRAIN application and setup, see [README.md](README.md).
+
 <div align="center">
   <img src="assets/img/ico.png" alt="LinguaHaru" height="180" />
 

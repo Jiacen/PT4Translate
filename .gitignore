@@ -65,3 +65,44 @@ tests/_portable_*/
 /dist_models/
 /data/_archive/
 /data/_capture/
+
+# Local credentials and databases (including custom test/data directories).
+/data/
+/dist_portable/
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+teacher-config.json
+relay-tokens*.json
+*.pem
+*.key
+
+# Generated test runs must never become regression fixtures.
+/.work_pytest*/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.py[cod]
+*.log
+/venv/
+/node_modules/
+
+# Portable executables are local delivery artifacts, not repository source.
+*.exe
+*.msi

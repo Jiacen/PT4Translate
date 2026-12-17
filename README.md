@@ -1,177 +1,67 @@
-<div align="center">
-  <img src="assets/img/ico.png" alt="LinguaHaru" height="180" />
+# SITRAIN 教材翻译与校对平台
 
-  <h1>LinguaHaru</h1>
+面向 Siemens/SITRAIN 教师的本地 Web 工具，提供教材上传、API 翻译、在线校对、发布和完整文件下载。支持单文件任务，也支持按项目、章节管理 Word/PPT 等教材。
 
-  <p>
-    English | <a href="README_ZH.md">简体中文</a> | <a href="README_JP.md">日本語</a>
-    <br/>
-    <a href="https://github.com/YANG-Haruka/LinguaHaru/wiki/en-Home" target="_blank">User Guide (Wiki)</a>
-  </p>
+当前教师试点版本：**v0.1.2-fix7**（2026-12-16），开发分支：`teacher-portable-pilot`。本仓库保存源码、测试和文档；教师绿色 ZIP 在开发机生成，不随 Git 提交。
 
-  <p>
-    <img src="https://img.shields.io/github/v/release/YANG-Haruka/LinguaHaru?style=flat-square" alt="Release"/>
-    <img src="https://img.shields.io/github/downloads/YANG-Haruka/LinguaHaru/total?style=flat-square" alt="Downloads"/>
-    <img src="https://img.shields.io/github/license/YANG-Haruka/LinguaHaru?style=flat-square" alt="License"/>
-    <img src="https://img.shields.io/github/stars/YANG-Haruka/LinguaHaru?style=flat-square" alt="Stars"/>
-    <img src="https://img.shields.io/badge/python-3.12-blue?style=flat-square" alt="Python"/>
-  </p>
+## 运行
 
-  <p><b>One-click, high-quality AI translation for documents, subtitles, images, video and live speech.</b><br/>
-  Two polished frontends (native desktop and web console) over one battle-tested engine — unzip and run, no installation.</p>
-</div>
+### 教师绿色版
 
-<div align="center">
-  <img src="assets/img/before-after.gif" width="92%" alt="Before / After translation demo"/>
-  <br/><sub><b>Original on the left, translation on the right</b> — manga, PDF papers, Word, Excel. Layout, images and formatting preserved.</sub>
-</div>
+1. 获取受邀内测的完整 ZIP，解压整个文件夹。
+2. 双击 `SITRAIN-Teacher.exe`，浏览器打开 `http://127.0.0.1:9000/`。
+3. 教材、配置、校对和历史版本保存在解压目录的 `sitrain_data/`。
 
----
+教师端需要 Windows 和已安装的 Microsoft Office，无需安装 Python。程序在本机运行，调用翻译 API 需要联网。每台电脑的数据独立保存，共用模型账号的云端额度仍会累计。
 
-## Supported Formats
+升级前退出旧服务并备份 `sitrain_data/`，替换程序和整个 `_internal/`；保留原数据，不用新包的空数据库覆盖。详见[教师绿色版构建与升级](docs/teacher_portable.md)。
 
-| Category | Formats |
-|---|---|
-| Office documents | DOCX · PPTX · XLSX · PDF |
-| Text & e-books | TXT · Markdown · EPUB · HTML · ODT · JSON · CSV / TSV |
-| Subtitles | SRT · VTT · ASS · SSA · LRC |
-| Images (plugin) | PNG · JPG · WebP · BMP … including scanned manga |
-| Video & audio (plugin) | MP4 · MKV · MP3 · WAV … automatic transcription plus subtitle translation |
-| Live speech (plugin) | Microphone or system audio, translated as you speak |
+### 从源码运行
 
-## Why LinguaHaru
+开发机安装 Python 3.12 和 Microsoft Office，首次运行 `Setup-SITRAIN.bat` 安装依赖，以后运行 `Start-SITRAIN.bat`。停止服务可在服务窗口按 `Ctrl+C`，或运行 `Stop-SITRAIN.ps1`。
 
-**Translation engine built for quality and speed.** Smart batching, concurrent requests with per-model rate control, translation caching, glossary enforcement, placeholder protection and post-translation QA checks. Atomic incremental writes make every job crash-safe; interrupted runs resume exactly where they stopped, and the 6.0 engine is 90%+ faster than the previous line.
+开发、依赖、隔离测试、发包和提交检查见[开发说明](docs/DEVELOPMENT.md)。测试使用独立数据目录和端口，避免影响正在使用的教材。
 
-**Two full frontends, one backend.**
-- **Desktop** — native Windows app in Fluent Design (light/dark, floating live captions, drag-and-drop everywhere).
-- **Web console** — the same features in your browser, with multi-user session isolation, LAN sharing and a public server mode.
+## 当前功能
 
-**Everything heavy is a plugin.** The base download stays small; install only what you need from the in-app Plugins page. NVIDIA GPUs are detected automatically and the GPU runtimes (CUDA torch, onnxruntime-gpu) are installed for you. Uninstalling a plugin reclaims every dependency it brought in.
+- 单文件与教材项目两个入口；章节可以只含 Word、只含 PPT，或包含关联文件。
+- 支持 PPTX/PPT、DOCX/DOC、XLSX/XLS、PDF、CSV/TSV、TXT/MD/JSON、HTML/HTM。旧 Office 格式转换为现代工作副本，原件保留。
+- 可配置 Qwen-MT、DeepSeek、OpenAI-compatible 及自定义 Provider；术语校验、数字 QA、后台持久任务和失败文件重试。
+- 文件翻译进度、当前阶段和预计翻译剩余时间；本机进程内共享 RPM/TPM 预算、429 冷却及成功请求断点。
+- Word/PPT 在线校对、**查找并替换（仅当前文件）**：先预览命中及修改对照，确认后生成新校对版本。不会修改配套文件、其他教材或术语表；跨文件译法通过术语表明确维护。
+- 已发布 Word/PPT 可通过“继续校对”修改并再次发布，原件和历史发布版本保留。
+- PPT 原位回填和原生 PowerPoint 预览，保留背景、图片、嵌入媒体、形状、列表、字体及字号。语言长度差异造成的折行仍需人工校对。
+- 配套 PPT—Word 图片同步：Word 实际页码、点击放大、逐项确认、进度保存；无幻灯片候选的装饰图片保留并允许直接交付。
+- 教材项目内单文件可恢复删除、章节/项目 ZIP 及交付清单。
 
-| Plugin | What it adds | GPU |
-|---|---|---|
-| PDF | Layout-preserving PDF translation (BabelDOC engine) | — |
-| Image OCR | Image translation with text re-rendering; PP-OCRv6 | Auto (~60× faster) |
-| Manga mode | Bubble detection, text erasing and re-lettering for scanned comics/PDFs, with proofread-and-re-export | Auto |
-| Video / Audio | Speech transcription (SenseVoice, Whisper, Qwen3-ASR) and subtitle translation; ffmpeg bundled | Auto |
-| Real-Time Voice | Streaming captions with sentence correction, hallucination guards and glossary enforcement | Auto |
-| Voice input | Microphone input and read-aloud on the quick-translate page | Auto |
+不提供独立图片、音视频、实时语音或漫画翻译入口。Office 内嵌图片和 PDF 的 OCR 属于教材处理范围。详细能力及边界见 [SITRAIN 功能说明](README_SITRAIN.md)。
 
-**Daily-driver conveniences.** Google-style quick translation with voice input and read-aloud; a full glossary manager (create / import / delete) applied across document, quick and live translation; per-project history with one-click resume; live token and cost estimation; an in-app proofreading editor with re-export; a first-run interactive tour; 13 fully localized UI languages.
+## 文档与验证
 
-**Safe and stable.** Fatal API errors (bad key, no balance) are detected and explained in your language; failed or stopped runs land in history and can be resumed; per-user session isolation and CSRF protection on the web; SHA-256-verified self-update with automatic rollback.
+| 文档 | 内容 |
+| --- | --- |
+| [开发说明](docs/DEVELOPMENT.md) | 环境、回归命令、版本与提交检查 |
+| [教师绿色版](docs/teacher_portable.md) | 构建、共用试用配置、升级及可选网关 |
+| [更新记录](CHANGELOG.md) | fix3—fix7 变更及验证范围 |
+| [仓库开发约定](AGENTS.md) | 数据保护、文件隔离、版本和安全约束 |
+| [教师使用手册](docs/teacher_user_manual.md) | Pilot 基础操作；近期流程以更新记录为准 |
+| [基线审计](docs/BASELINE-AUDIT.md) | 上游版本、许可证和复用边界 |
 
-**Mainland-China friendly.** Dependencies, models and updates all fall back to fast mirrors automatically (Tsinghua PyPI, hf-mirror, ModelScope, Baidu BOS, ghproxy) — no VPN required.
+本次提交前按开发说明复跑核心回归：123 通过，1 项独立 Office 用例未计入；前端交互回归 25 通过。fix7 另有 Windows + Office 隔离绿色包的交付和原生预览验证。此记录不代表所有真实教材的排版已验收；新教材仍应在发布前核对完整页面。复现命令与限制见[更新记录](CHANGELOG.md)。
 
-## Quick Start
+## 工程结构
 
-### Option A (recommended): portable build
-
-No Python, no CUDA setup. Download, unzip, double-click.
-
-1. Grab a package from [Releases](https://github.com/YANG-Haruka/LinguaHaru/releases/latest):
-   - `LinguaHaru-*-desktop-portable.zip` — native desktop app
-   - `LinguaHaru-*-web-portable.zip` — web console (opens your browser automatically)
-2. Unzip anywhere, then run `Start-Desktop.bat` or `Start-Web.bat`.
-3. In **Interface Management**, add an interface (e.g. DeepSeek), paste your API key, click the card to activate.
-4. Need PDF / OCR / video / live voice? Install the plugin from the **Plugins** page — one click, GPU handled automatically.
-5. When a new version ships, the app updates itself in place — plugins, models and settings are preserved.
-
-### Option B: run from source
-
-```bash
-conda create -n lingua-haru python=3.12 && conda activate lingua-haru
-pip install -r requirements/base.txt
-
-pip install -r requirements/web.txt   # web:     python -m webapp.server
-pip install -r requirements/qt.txt    # desktop: python app_qt.py
+```text
+sitrain_app/           SITRAIN API、业务、版本、同步和 Web UI
+core/                 复用的 LinguaHaru 抽取与格式回填内核
+scripts/              本地启动、Office 子进程和干净试用包构建
+tests/                自动化回归；生成产物不提交
+docs/                 构建说明、手册、审计和各版本说明
+SITRAIN-Teacher.spec   Windows 绿色版 PyInstaller 配置
 ```
 
-Optional plugins can be installed from the in-app Plugins page, or manually:
+`sitrain_data/`、`teacher_packages/`、`dist/`、构建缓存、测试临时数据库、`.env` 和凭证文件均不应进入 Git。API Key 仅保存在服务端运行配置中。本轮受邀内测按用户授权将现有共用 Qwen Key 放入全新空数据库的分发 ZIP；该 ZIP 不上传 GitHub，不复制开发机教材或历史数据。
 
-```bash
-pip install -r plugins/pdf/requirements.txt       # PDF (BabelDOC)
-pip install -r plugins/ocr/requirements.txt       # image OCR + manga mode
-pip install -r plugins/video/requirements.txt     # video/audio + real-time voice
-pip install -r plugins/speechio/requirements.txt  # voice input + read-aloud
-```
+## 上游与许可证
 
-### Recommended engine
-
-**[DeepSeek](https://platform.deepseek.com/)'s latest Flash model** — fast, high-quality and inexpensive. Paste your API key into Interface Management and activate.
-
-Local models (Ollama / LM Studio) are supported for offline or privacy-sensitive use, but online APIs are noticeably faster and better for most workloads.
-
-## Screenshots
-
-<table>
-  <tr>
-    <td><img src="assets/img/screenshots/translate-done.png" alt="One-click file translation with a live dashboard"/></td>
-    <td><img src="assets/img/screenshots/plugins.png" alt="On-demand plugins with automatic GPU"/></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>One-click file translation with a live dashboard</sub></td>
-    <td align="center"><sub>On-demand plugins with automatic GPU</sub></td>
-  </tr>
-  <tr>
-    <td><img src="assets/img/screenshots/quick-translate.png" alt="Quick translate with voice input"/></td>
-    <td><img src="assets/img/screenshots/live-voice.png" alt="Real-time voice captions"/></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>Quick translate with voice input</sub></td>
-    <td align="center"><sub>Real-time voice captions</sub></td>
-  </tr>
-  <tr>
-    <td><img src="assets/img/screenshots/translate-light.png" alt="Light theme"/></td>
-    <td><img src="assets/img/screenshots/history.png" alt="History with one-click resume"/></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>Light theme</sub></td>
-    <td align="center"><sub>History with one-click resume</sub></td>
-  </tr>
-</table>
-
-## Deployment
-
-| Mode | How |
-|---|---|
-| Desktop | `Start-Desktop.bat` (portable) or `python app_qt.py` |
-| Local web | `Start-Web.bat` (portable) or `python -m webapp.server` — auto-picks a free port from 8080 |
-| LAN sharing | Toggle LAN mode in web Settings; every device on the network can use one host |
-| Public server | Server mode hides key/model management from visitors and serves with the host's key |
-| Docker | `docker compose up -d` — see `Dockerfile` / `docker-compose.yml`; honors `HOST` / `PORT` / `ADMIN_PASSWORD` |
-
-## Project Structure
-
-```
-core/                Backend — all non-UI logic
-  engine/            Translation engine (batching, retry, QA, caching)
-  translators/       Per-format translator classes (docx, pptx, xlsx, pdf, srt, ...)
-  pipelines/         Extract/restore pipelines + media (STT) / image (OCR) / manga
-  llm/               LLM API wrappers (online / local)
-webapp/              Web frontend — FastAPI + static HTML/CSS/JS
-qt_app/              Desktop frontend — PySide6 + Fluent Widgets
-plugins/             Optional-plugin manifests (installed on demand in-app)
-config/              Static config — prompts, locales, api_config, default settings
-assets/              Static assets — icons, images, tiktoken data
-glossary/            Seed glossary (Default.csv)
-requirements/        base.txt + per-frontend extras
-tools/               Build scripts (portable builder)
-tests/               Test suite (formats corpus, web sessions, i18n, updater, ...)
-```
-
-## Contact
-
-<div align="center">
-  <a href="https://www.harukayang.com/" target="_blank">Homepage</a> ·
-  <a href="https://www.linkedin.com/in/yang-haruka/" target="_blank">LinkedIn</a> ·
-  QQ 3234306205 · WeChat HarukaQnQ
-</div>
-
-## Disclaimer
-
-This software is fully open-source under the GPL-3.0 license and can be freely used.
-It only provides AI-based translation services; the creator holds no responsibility for the translated content.
-Please ensure your use complies with applicable laws and regulations.
-Attribution is always appreciated and makes us happy~ but it's totally optional (´ω｀)♡
+基于 [LinguaHaru](https://github.com/YANG-Haruka/LinguaHaru) `v6.8.1`（`b3f73b8`），沿用 [GPL-3.0](LICENSE)。保留上游翻译内核及原有版权信息。[上游介绍存档](README_UPSTREAM.md)、[中文](README_ZH.md)和[日文](README_JP.md)描述上游能力，不作为本平台的运行入口或支持范围。根目录 `version.json` 为上游版本信息；教师版版本来源为 `sitrain_app/__init__.py`。

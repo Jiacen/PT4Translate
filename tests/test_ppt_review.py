@@ -256,7 +256,7 @@ def test_review_assist_uses_structural_source_mapping_for_memory_and_same_source
     assert next(o for o in refreshed['objects'] if o['id'] == second_obj['id'])['paragraphs'] == ['共享术语']
     memory = client.post(f'/api/files/{fid}/pages/1/translation-memory', json={'base_version':applied.json()['version_id'],'object_id':first_obj['id']})
     assert memory.status_code == 200, memory.text
-    assert db.scalar("SELECT target FROM translation_memory WHERE source='Shared source'") == '共享术语'
+    assert db.scalar("SELECT target FROM file_translation_memory WHERE file_id=? AND source='Shared source'", (fid,)) == '共享术语'
     assert db.scalar("SELECT COUNT(*) FROM review_changes WHERE file_id=?", (fid,)) == 2
 
 
